@@ -1,5 +1,5 @@
 {
-  "poll_s": 20,
+  "poll_s": 8,
   "entry_delay_s": 15,
   "size_usd": 25,
   "fee_pct": 1.0,
