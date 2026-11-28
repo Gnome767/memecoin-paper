@@ -1,0 +1,62 @@
+# Memecoin paper bot on GitHub so it keeps running while the laptop is off.
+# Paper only: it reads public market data and never holds keys, signs, or trades.
+# The ledger (ledger.db) lives alone on the "data" branch, kept as a single commit
+# that is rewritten each run so the history does not grow.
+# Pause it with the repo variable BOT_ENABLED=false (scheduled runs are then skipped).
+
+name: Paper bot
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long to run this job
+        default: "9"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: paper-bot
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  run:
+    if: vars.BOT_ENABLED != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: data
+          path: data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run cycles
+        env:
+          LEDGER_PATH: data/ledger.db
+        run: python -I bot.py --minutes "${{ github.event.inputs.minutes || '9' }}"
+      - name: Summary
+        if: always()
+        env:
+          LEDGER_PATH: data/ledger.db
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          python report.py >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Save ledger
+        if: always()
+        run: |
+          cd data
+          git config user.name "paper-bot"
+          git config user.email "paper-bot@users.noreply.github.com"
+          git add ledger.db
+          git commit --amend -m "ledger $(date -u +%FT%TZ)" --allow-empty
+          git push --force origin HEAD:data

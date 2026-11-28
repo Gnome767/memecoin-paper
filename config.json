@@ -1,0 +1,9 @@
+{
+  "poll_s": 20,
+  "entry_delay_s": 15,
+  "size_usd": 25,
+  "fee_pct": 1.0,
+  "max_open_per_variant": 10,
+  "rpc_url": "https://api.mainnet-beta.solana.com",
+  "wallets": []
+}

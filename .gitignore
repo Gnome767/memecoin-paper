@@ -1,0 +1,4 @@
+ledger.db
+ledger.db-*
+STOP
+__pycache__/
