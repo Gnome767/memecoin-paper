@@ -294,6 +294,8 @@ async def telegram_loop(stop):
         return
     offset = 0
     loop = asyncio.get_event_loop()
+    await tg_send("Stream bot started. It tracks every new pump.fun coin and will message you when an alert rule fires. "
+                  "Commands: /capital 500, /took 12 20, /pause, /resume, /status. It never places trades.")
     while not stop.is_set():
         ups = await loop.run_in_executor(None, lambda: tg_call("getUpdates", offset=offset, timeout=20, allowed_updates=["message", "callback_query"]))
         for u in ups or []:
