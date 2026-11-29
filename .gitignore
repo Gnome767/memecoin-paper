@@ -5,3 +5,4 @@ __pycache__/
 dashboard.html
 stream.db
 stream.db-*
+dashboard_stream.html

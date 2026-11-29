@@ -281,7 +281,7 @@ async def tg_send(text, buttons=None):
 
 
 def links(mint):
-    return f'<a href="https://pump.fun/coin/{mint}">pump.fun</a> | <a href="https://dexscreener.com/solana/{mint}">Dexscreener</a> | <a href="https://rugcheck.xyz/tokens/{mint}">RugCheck</a>'
+    return f'<a href="https://axiom.trade/token/{mint}?chain=sol">Open in Axiom</a> | <a href="https://pump.fun/coin/{mint}">pump.fun</a> |<a href="https://dexscreener.com/solana/{mint}">Dexscreener</a> | <a href="https://rugcheck.xyz/tokens/{mint}">RugCheck</a>'
 
 
 def record(variant):
