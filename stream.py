@@ -136,6 +136,15 @@ def on_trade(mint, sol, tok, is_buy, user, vs, vt, rt):
     if s is None:
         return
     now = time.time()
+    if vs <= 0 or vt <= 0:  # emptied or finished curve: close at the last good price and stop tracking
+        for p in [p for p in OPEN.values() if p["mint"] == mint and p["state"] == "open"]:
+            close(p, s, "grad")
+        for p in [p for p in OPEN.values() if p["mint"] == mint and p["state"] == "pending"]:
+            DB.execute("DELETE FROM positions WHERE id=?", (p["id"],))
+            OPEN.pop(p["id"], None)
+            OPEN_COUNT[p["variant"]] -= 1
+        TS.pop(mint, None)
+        return
     s["vs"], s["vt"], s["rt"] = vs, vt, rt
     s["price"] = vs / vt
     s["last_ts"] = now
@@ -184,7 +193,7 @@ def signal(variant, s, age):
 
 
 def fill(p, s):
-    toks = buy_tokens(p["size"], s["vs"], s["vt"])
+    toks = buy_tokens(p["size"], s["vs"], s["vt"]) if s["vs"] > 0 and s["vt"] > 0 and s["price"] > 0 else 0.0
     if toks <= 0:
         DB.execute("DELETE FROM positions WHERE id=?", (p["id"],))
         OPEN.pop(p["id"], None)
@@ -195,11 +204,23 @@ def fill(p, s):
 
 
 def check_exit(p, s, now):
+    try:
+        _check_exit(p, s, now)
+    except Exception as e:  # one bad position must never stop the whole bot
+        log("exit error", p.get("variant"), repr(e))
+        if p.get("state") == "open":
+            try:
+                close(p, s, "time")
+            except Exception:
+                OPEN.pop(p["id"], None)
+
+
+def _check_exit(p, s, now):
     ex = EXITS[VARIANTS[p["variant"]][1]]
     steps = ex.get("steps")
     if steps:
         p["peak_mark"] = max(p["peak_mark"], s["price"])
-        gain = 100 * (s["price"] / p["entry_mark"] - 1)
+        gain = 100 * (s["price"] / p["entry_mark"] - 1) if p["entry_mark"] > 0 else 0.0
         while p["steps_done"] < len(steps) and p["tokens"] > 0 and gain >= steps[p["steps_done"]][0]:
             at, frac = steps[p["steps_done"]]
             sell = min(p["tokens"], p["tokens0"] * frac)
@@ -491,7 +512,16 @@ async def main():
         asyncio.get_event_loop().call_later(mins * 60, stop.set)
     if (ROOT / "STOP").exists():
         return
-    await asyncio.gather(stream(stop), sweeper(stop), telegram_loop(stop))
+    async def guard(fn):
+        while not stop.is_set():
+            try:
+                await fn(stop)
+                return
+            except Exception as e:  # restart the part that failed instead of ending the whole job
+                log("restarting", fn.__name__, repr(e)[:120])
+                await asyncio.sleep(2)
+
+    await asyncio.gather(guard(stream), guard(sweeper), guard(telegram_loop))
 
 
 if __name__ == "__main__":
