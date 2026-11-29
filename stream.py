@@ -128,7 +128,7 @@ def on_create(name, sym, mint, creator):
     TS[mint] = dict(name=name, sym=sym, mint=mint, creator=creator, created=time.time(), buys=0, sells=0,
                     buyers=set(), creator_sold=False, vs=30.0, vt=1_073_000_000.0, rt=INIT_REAL_TOKENS,
                     price=30.0 / 1_073_000_000.0, peak_price=30.0 / 1_073_000_000.0, peak_prog=0.0,
-                    last_buy=False, last_ts=time.time(), fired=set())
+                    last_buy=False, last_ts=time.time(), fired=set(), hist=[])
 
 
 def on_trade(mint, sol, tok, is_buy, user, vs, vt, rt, ts=None):
@@ -151,6 +151,9 @@ def on_trade(mint, sol, tok, is_buy, user, vs, vt, rt, ts=None):
     s["chain_ts"] = ts if ts else now  # block time of the newest event we have seen
     s["last_buy"] = bool(is_buy)
     s["peak_price"] = max(s["peak_price"], s["price"])
+    s["hist"].append((now - s["created"], s["price"]))
+    if len(s["hist"]) > 800:
+        s["hist"] = s["hist"][::2]
     s["peak_prog"] = max(s["peak_prog"], progress(s))
     if is_buy:
         s["buys"] += 1
@@ -290,6 +293,74 @@ def tg_call(method, **params):
         return None
 
 
+def make_chart(s, ex, sol_usd):
+    """Dark price chart of the coin since launch, with the plan's target and stop levels. Returns PNG bytes or None."""
+    h = s.get("hist") or []
+    if len(h) < 3:
+        return None
+    import io
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter
+    bg, fg, mute, acc = "#0e1513", "#e5eeea", "#8fa39b", "#3dc7b6"
+    xs = [x[0] / 60 for x in h]
+    ys = [x[1] * 1e9 * sol_usd for x in h]
+    cur = ys[-1]
+    fig, ax = plt.subplots(figsize=(6.4, 3.5), dpi=110)
+    fig.patch.set_facecolor(bg)
+    ax.set_facecolor(bg)
+    ax.plot(xs, ys, color=acc, lw=2)
+    ax.fill_between(xs, ys, min(ys) * 0.9, color=acc, alpha=0.12)
+    ax.axhline(cur, color=fg, lw=0.8, ls=":")
+    levels = []
+    if ex.get("steps"):
+        levels = [(ex["steps"][0][0], "first sell"), (ex["steps"][-1][0], "last sell")] if len(ex["steps"]) > 1 else [(ex["steps"][0][0], "sell")]
+    elif ex.get("tp"):
+        levels = [(ex["tp"], "take profit")]
+    for pct, label in levels:
+        ax.axhline(cur * (1 + pct / 100), color="#4ade80", lw=1, ls="--")
+        ax.text(xs[0], cur * (1 + pct / 100), f" {label} +{pct}%", color="#4ade80", fontsize=8, va="bottom")
+    ax.axhline(cur * (1 + ex["sl"] / 100), color="#f87171", lw=1, ls="--")
+    ax.text(xs[0], cur * (1 + ex["sl"] / 100), f" stop {ex['sl']}%", color="#f87171", fontsize=8, va="top")
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"${v / 1000:.1f}K" if v < 1e6 else f"${v / 1e6:.2f}M"))
+    ax.set_xlabel("minutes since launch", color=mute, fontsize=8)
+    ax.tick_params(colors=mute, labelsize=8)
+    for sp in ax.spines.values():
+        sp.set_color("#26332f")
+    ax.set_title(f"{s['name'][:28]}  ${s['sym'][:10]}", color=fg, loc="left", fontsize=11, fontweight="bold")
+    fig.text(0.01, 0.01, f"curve {progress(s) * 100:.0f}% full   {len(s['buyers'])} buyers   now ${cur:,.0f} market cap", color=mute, fontsize=8)
+    fig.tight_layout(rect=(0, 0.03, 1, 1))
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", facecolor=bg)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def tg_photo(png, caption, buttons):
+    if not TOKEN or not CHAT:
+        return None
+    boundary = "----b" + hashlib.md5(os.urandom(8)).hexdigest()
+    fields = {"chat_id": CHAT, "caption": caption, "parse_mode": "HTML"}
+    if buttons:
+        fields["reply_markup"] = json.dumps({"inline_keyboard": buttons})
+    crlf = bytes([13, 10])
+    bnd = boundary.encode()
+    body = b""
+    for k, v in fields.items():
+        body += b"--" + bnd + crlf + b'Content-Disposition: form-data; name="' + k.encode() + b'"' + crlf + crlf + str(v).encode() + crlf
+    body += (b"--" + bnd + crlf + b'Content-Disposition: form-data; name="photo"; filename="chart.png"' + crlf
+             + b"Content-Type: image/png" + crlf + crlf + png + crlf + b"--" + bnd + b"--" + crlf)
+    try:
+        req = urllib.request.Request(f"https://api.telegram.org/bot{TOKEN}/sendPhoto", data=body,
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return json.loads(r.read()).get("result")
+    except Exception as e:
+        log("telegram photo error", type(e).__name__)
+        return None
+
+
 async def tg_send(text, buttons=None):
     # The Actions log of a public repo is public: log only the title line, never sizes or capital.
     title = text.split("\n")[0]
@@ -309,6 +380,11 @@ def links(mint):
 def record(variant):
     r = DB.execute("SELECT COUNT(*) n, AVG(pnl_pct) a FROM positions WHERE variant=? AND state='closed'", (variant,)).fetchone()
     return r["n"], r["a"]
+
+
+def bar(x, n=10):
+    k = max(0, min(n, round(x * n)))
+    return "[" + "#" * k + "-" * (n - k) + "]"
 
 
 def plan_text(ex):
@@ -346,6 +422,18 @@ async def send_alert(variant, s, age):
             f"<code>{s['mint']}</code>\n{links(s['mint'])}")
     btn = [[{"text": "Accept 100%", "callback_data": f"a|{aid}|100"}, {"text": "Accept 50%", "callback_data": f"a|{aid}|50"},
             {"text": "Skip", "callback_data": f"s|{aid}|0"}]]
+    loop = asyncio.get_event_loop()
+    png = None
+    try:
+        png = await loop.run_in_executor(None, lambda: make_chart(s, ex, SOL_USD[0]))
+    except Exception as e:
+        log("chart error", repr(e)[:80])
+    plain = len(html.unescape(text.replace("<code>", "").replace("</code>", "")))
+    if png and plain < 1000:
+        log("TELEGRAM:", f"<b>Signal #{aid}: {s['name']}</b> (with chart)"[:80])
+        ok = await loop.run_in_executor(None, lambda: tg_photo(png, text, btn))
+        if ok:
+            return
     await tg_send(text, btn)
 
 
