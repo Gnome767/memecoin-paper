@@ -102,6 +102,12 @@ FILTERS = {
     and not s["creator_sold"] and 0.05 <= progress(s) <= 0.45,
     "early": lambda s, age: age <= 90 and len(s["buyers"]) >= 12 and s["buys"] >= 2 * s["sells"]
     and not s["creator_sold"] and progress(s) >= 0.03,
+    # Round-two research (Nov 2026): demand at 5 min (survival study), deeper dips from a real run peak, organic volume
+    "demand5": lambda s, age: 300 <= age <= 360 and len(s["buyers"]) >= 21 and not s["creator_sold"],
+    "dipdeep": lambda s, age: s["peak_price"] * 1e9 * SOL_USD[0] >= 10000 and 0.50 <= s["price"] / s["peak_price"] <= 0.60
+    and len(s["buyers"]) >= 15 and not s["creator_sold"] and s["last_buy"] and age <= 2400,
+    "organic": lambda s, age: 30 <= age <= 600 and len(s["buyers"]) >= 12 and s["sol_in"] >= 3 and s["sol_in"] / max(1, s["buys"]) >= 0.1
+    and s["buys"] >= 1.3 * s["sells"] and not s["creator_sold"],
     "dip": lambda s, age: s["peak_prog"] >= 0.20 and 0.55 <= s["price"] / s["peak_price"] <= 0.75
     and len(s["buyers"]) >= 30 and not s["creator_sold"] and s["last_buy"] and age <= 900,
 }
@@ -109,6 +115,7 @@ EXITS = {
     "tp50_sl25_5m": dict(tp=50, sl=-25, trail=None, hold=300),
     "tp100_sl35_15m": dict(tp=100, sl=-35, trail=None, hold=900),
     "trail25_10m": dict(tp=None, sl=-25, trail=25, hold=600),
+    "tp45_sl12_10m": dict(tp=45, sl=-12, trail=None, hold=600),
     # Selling in pieces. steps = (gain % on the coin's price, share of the ORIGINAL position to sell).
     # Every sale pays the 1% fee and the flat tip, so many small sales cost more than one big one.
     "ladder10": dict(tp=None, sl=-25, trail=None, hold=900, steps=[(10 * i, 0.1) for i in range(1, 11)]),
@@ -128,7 +135,7 @@ def on_create(name, sym, mint, creator):
     TS[mint] = dict(name=name, sym=sym, mint=mint, creator=creator, created=time.time(), buys=0, sells=0,
                     buyers=set(), creator_sold=False, vs=30.0, vt=1_073_000_000.0, rt=INIT_REAL_TOKENS,
                     price=30.0 / 1_073_000_000.0, peak_price=30.0 / 1_073_000_000.0, peak_prog=0.0,
-                    last_buy=False, last_ts=time.time(), fired=set(), hist=[])
+                    last_buy=False, last_ts=time.time(), fired=set(), hist=[], sol_in=0.0)
 
 
 def on_trade(mint, sol, tok, is_buy, user, vs, vt, rt, ts=None):
@@ -157,6 +164,7 @@ def on_trade(mint, sol, tok, is_buy, user, vs, vt, rt, ts=None):
     s["peak_prog"] = max(s["peak_prog"], progress(s))
     if is_buy:
         s["buys"] += 1
+        s["sol_in"] += sol
         s["buyers"].add(user)
     else:
         s["sells"] += 1
@@ -167,7 +175,7 @@ def on_trade(mint, sol, tok, is_buy, user, vs, vt, rt, ts=None):
     if rt <= 0:  # curve finished, token graduates: close what is still open at the last curve price
         for p in [p for p in OPEN.values() if p["mint"] == mint and p["state"] == "open"]:
             close(p, s, "grad")
-    if is_buy and now - s["created"] <= 900:
+    if is_buy and now - s["created"] <= 2400:
         age = now - s["created"]
         for v, (f, e) in VARIANTS.items():
             if v in s["fired"] or OPEN_COUNT.get(v, 0) >= CFG["max_open_per_variant"]:
