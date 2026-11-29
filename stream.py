@@ -131,7 +131,7 @@ def on_create(name, sym, mint, creator):
                     last_buy=False, last_ts=time.time(), fired=set())
 
 
-def on_trade(mint, sol, tok, is_buy, user, vs, vt, rt):
+def on_trade(mint, sol, tok, is_buy, user, vs, vt, rt, ts=None):
     s = TS.get(mint)
     if s is None:
         return
@@ -148,6 +148,7 @@ def on_trade(mint, sol, tok, is_buy, user, vs, vt, rt):
     s["vs"], s["vt"], s["rt"] = vs, vt, rt
     s["price"] = vs / vt
     s["last_ts"] = now
+    s["chain_ts"] = ts if ts else now  # block time of the newest event we have seen
     s["last_buy"] = bool(is_buy)
     s["peak_price"] = max(s["peak_price"], s["price"])
     s["peak_prog"] = max(s["peak_prog"], progress(s))
@@ -184,7 +185,7 @@ def signal(variant, s, age):
         (variant, s["mint"], s["name"], "pending", now, CFG["size_sol"], age, len(s["buyers"]), progress(s)),
     )
     pid = DB.execute("SELECT last_insert_rowid()").fetchone()[0]
-    OPEN[pid] = dict(id=pid, variant=variant, mint=s["mint"], state="pending", signal_ts=now, size=CFG["size_sol"], tokens=0.0,
+    OPEN[pid] = dict(id=pid, variant=variant, mint=s["mint"], state="pending", signal_ts=now, chain_ts=s["chain_ts"], size=CFG["size_sol"], tokens=0.0,
                      peak_val=0.0, tokens0=0.0, realized=0.0, steps_done=0, entry_mark=0.0, peak_mark=0.0)
     OPEN_COUNT[variant] = OPEN_COUNT.get(variant, 0) + 1
     f, e = VARIANTS[variant]
@@ -445,7 +446,7 @@ async def stream(stop):
                             sol, tok = struct.unpack_from("<QQ", buf, 40)
                             vs, vt, rs, rt = struct.unpack_from("<QQQQ", buf, 97)
                             events += 1
-                            on_trade(mint, sol / 1e9, tok / 1e6, buf[56], b58(buf[57:89]), vs / 1e9, vt / 1e6, rt / 1e6)
+                            on_trade(mint, sol / 1e9, tok / 1e6, buf[56], b58(buf[57:89]), vs / 1e9, vt / 1e6, rt / 1e6, struct.unpack_from("<q", buf, 89)[0])
                         elif d8 == CREATE:
                             try:
                                 o = 8
@@ -472,7 +473,7 @@ async def sweeper(stop):
             s = TS.get(p["mint"])
             if s is None:
                 continue
-            if p["state"] == "pending" and now - p["signal_ts"] >= CFG["latency_s"]:
+            if p["state"] == "pending" and (s.get("chain_ts", 0) >= p["chain_ts"] + CFG["latency_s"] or now - p["signal_ts"] >= CFG["latency_s"] + 45):
                 fill(p, s)
             elif p["state"] == "open":
                 check_exit(p, s, now)
