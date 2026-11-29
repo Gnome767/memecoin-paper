@@ -1,0 +1,460 @@
+"""Live pump.fun bonding-curve paper bot with Telegram alerts.
+
+Reads every pump.fun trade from the public Solana websocket (free, no key), tracks each new token from its
+first second, and opens pretend positions under several rule variants. Fills use the exact bonding-curve
+formula with pump.fun's 1% fee plus a flat priority tip, one second or so after the signal.
+
+Telegram (optional): a short alert for the chosen rules, with Accept / Skip buttons. Accepting records that you
+meant to take it and the bot then tells you when its exit rule fires. It never holds a key and never places an
+order: you place the trade yourself.
+
+Run:  python -I stream.py [--minutes N]      Report:  python -I stream.py --report
+"""
+import asyncio
+import base64
+import hashlib
+import html
+import json
+import os
+import pathlib
+import sqlite3
+import struct
+import sys
+import time
+import urllib.error
+import urllib.request
+
+import websockets
+
+ROOT = pathlib.Path(__file__).parent
+CFG = json.loads((ROOT / "stream_config.json").read_text())
+DB = sqlite3.connect(os.environ.get("STREAM_LEDGER") or ROOT / "stream.db", isolation_level=None)
+DB.row_factory = sqlite3.Row
+PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+CHAT = str(os.environ.get("TELEGRAM_CHAT_ID", ""))
+INIT_REAL_TOKENS = 793_100_000.0  # tokens on the curve at launch; progress = 1 - remaining/this
+
+DB.executescript(
+    """
+CREATE TABLE IF NOT EXISTS positions(id INTEGER PRIMARY KEY, variant TEXT, mint TEXT, name TEXT, state TEXT,
+  signal_ts REAL, entry_ts REAL, size_sol REAL, tokens REAL, peak_val REAL, exit_ts REAL, exit_reason TEXT,
+  pnl_sol REAL, pnl_pct REAL, age REAL, buyers INTEGER, progress REAL);
+CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, ts REAL, mint TEXT, name TEXT, variant TEXT,
+  size_usd REAL, status TEXT, accepted_usd REAL);
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+"""
+)
+
+A58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def b58(b):
+    n = int.from_bytes(b, "big")
+    s = ""
+    while n:
+        n, r = divmod(n, 58)
+        s = A58[r] + s
+    return "1" * (len(b) - len(b.lstrip(b"\0"))) + s
+
+
+def disc(n):
+    return hashlib.sha256(b"event:" + n.encode()).digest()[:8]
+
+
+TRADE, CREATE = disc("TradeEvent"), disc("CreateEvent")
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def setting(k, default=None):
+    r = DB.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
+    return r["v"] if r else default
+
+
+def put(k, v):
+    DB.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, str(v)))
+
+
+# ---------- curve maths (SOL and whole tokens) ----------
+def buy_tokens(sol, vs, vt):
+    net = sol * (1 - CFG["fee_pct"] / 100) - CFG["tip_sol"]
+    if net <= 0:
+        return 0.0
+    return vt - vs * vt / (vs + net)
+
+
+def sell_value(tokens, vs, vt):
+    gross = vs - vs * vt / (vt + tokens)
+    return gross * (1 - CFG["fee_pct"] / 100) - CFG["tip_sol"]
+
+
+# ---------- rule variants ----------
+def progress(s):
+    return 1 - s["rt"] / INIT_REAL_TOKENS
+
+
+FILTERS = {
+    "control": lambda s, age: 30 <= age <= 300 and len(s["buyers"]) >= 8,
+    "buyers": lambda s, age: 20 <= age <= 300 and len(s["buyers"]) >= 25 and s["buys"] >= 1.5 * s["sells"]
+    and not s["creator_sold"] and 0.05 <= progress(s) <= 0.45,
+    "early": lambda s, age: age <= 90 and len(s["buyers"]) >= 12 and s["buys"] >= 2 * s["sells"]
+    and not s["creator_sold"] and progress(s) >= 0.03,
+    "dip": lambda s, age: s["peak_prog"] >= 0.20 and 0.55 <= s["price"] / s["peak_price"] <= 0.75
+    and len(s["buyers"]) >= 30 and not s["creator_sold"] and s["last_buy"] and age <= 900,
+}
+EXITS = {
+    "tp50_sl25_5m": dict(tp=50, sl=-25, trail=None, hold=300),
+    "tp100_sl35_15m": dict(tp=100, sl=-35, trail=None, hold=900),
+    "trail25_10m": dict(tp=None, sl=-25, trail=25, hold=600),
+}
+VARIANTS = {f"{f}|{e}": (f, e) for f in FILTERS for e in EXITS}
+
+TS = {}          # mint -> token state
+OPEN = {}        # position id -> dict
+OPEN_COUNT = {}  # variant -> open positions
+SOL_USD = [70.0]
+ALERT_TIMES = []
+PAUSED = [False]
+
+
+def on_create(name, sym, mint, creator):
+    TS[mint] = dict(name=name, sym=sym, mint=mint, creator=creator, created=time.time(), buys=0, sells=0,
+                    buyers=set(), creator_sold=False, vs=30.0, vt=1_073_000_000.0, rt=INIT_REAL_TOKENS,
+                    price=30.0 / 1_073_000_000.0, peak_price=30.0 / 1_073_000_000.0, peak_prog=0.0,
+                    last_buy=False, last_ts=time.time(), fired=set())
+
+
+def on_trade(mint, sol, tok, is_buy, user, vs, vt, rt):
+    s = TS.get(mint)
+    if s is None:
+        return
+    now = time.time()
+    s["vs"], s["vt"], s["rt"] = vs, vt, rt
+    s["price"] = vs / vt
+    s["last_ts"] = now
+    s["last_buy"] = bool(is_buy)
+    s["peak_price"] = max(s["peak_price"], s["price"])
+    s["peak_prog"] = max(s["peak_prog"], progress(s))
+    if is_buy:
+        s["buys"] += 1
+        s["buyers"].add(user)
+    else:
+        s["sells"] += 1
+        if user == s["creator"]:
+            s["creator_sold"] = True
+    for p in [p for p in OPEN.values() if p["mint"] == mint and p["state"] == "open"]:
+        check_exit(p, s, now)
+    if rt <= 0:  # curve finished, token graduates: close what is still open at the last curve price
+        for p in [p for p in OPEN.values() if p["mint"] == mint and p["state"] == "open"]:
+            close(p, s, "grad")
+    if is_buy and now - s["created"] <= 900:
+        age = now - s["created"]
+        for v, (f, e) in VARIANTS.items():
+            if v in s["fired"] or OPEN_COUNT.get(v, 0) >= CFG["max_open_per_variant"]:
+                continue
+            try:
+                ok = FILTERS[f](s, age)
+            except Exception:
+                ok = False
+            if ok:
+                s["fired"].add(v)
+                signal(v, s, age)
+
+
+def signal(variant, s, age):
+    now = time.time()
+    DB.execute(
+        "INSERT INTO positions(variant,mint,name,state,signal_ts,size_sol,age,buyers,progress) VALUES(?,?,?,?,?,?,?,?,?)",
+        (variant, s["mint"], s["name"], "pending", now, CFG["size_sol"], age, len(s["buyers"]), progress(s)),
+    )
+    pid = DB.execute("SELECT last_insert_rowid()").fetchone()[0]
+    OPEN[pid] = dict(id=pid, variant=variant, mint=s["mint"], state="pending", signal_ts=now, size=CFG["size_sol"], tokens=0.0, peak_val=0.0)
+    OPEN_COUNT[variant] = OPEN_COUNT.get(variant, 0) + 1
+    f, e = VARIANTS[variant]
+    if f in CFG["alert_filters"] and e == CFG["alert_exit"]:
+        asyncio.get_event_loop().create_task(send_alert(variant, dict(s), age))
+
+
+def fill(p, s):
+    toks = buy_tokens(p["size"], s["vs"], s["vt"])
+    if toks <= 0:
+        DB.execute("DELETE FROM positions WHERE id=?", (p["id"],))
+        OPEN.pop(p["id"], None)
+        OPEN_COUNT[p["variant"]] -= 1
+        return
+    p.update(state="open", tokens=toks, entry_ts=time.time(), peak_val=p["size"])
+    DB.execute("UPDATE positions SET state='open', entry_ts=?, tokens=?, peak_val=? WHERE id=?", (p["entry_ts"], toks, p["size"], p["id"]))
+
+
+def check_exit(p, s, now):
+    ex = EXITS[VARIANTS[p["variant"]][1]]
+    val = sell_value(p["tokens"], s["vs"], s["vt"])
+    p["peak_val"] = max(p["peak_val"], val)
+    pnl = 100 * (val / p["size"] - 1)
+    if ex["tp"] is not None and pnl >= ex["tp"]:
+        close(p, s, "tp")
+    elif pnl <= ex["sl"]:
+        close(p, s, "sl")
+    elif ex["trail"] and p["peak_val"] >= p["size"] * 1.2 and val <= p["peak_val"] * (1 - ex["trail"] / 100):
+        close(p, s, "trail")
+    elif now - p["entry_ts"] >= ex["hold"]:
+        close(p, s, "time")
+
+
+def close(p, s, reason):
+    if p["state"] != "open":
+        return
+    val = sell_value(p["tokens"], s["vs"], s["vt"])
+    pnl = val - p["size"]
+    p["state"] = "closed"
+    DB.execute(
+        "UPDATE positions SET state='closed', exit_ts=?, exit_reason=?, pnl_sol=?, pnl_pct=? WHERE id=?",
+        (time.time(), reason, pnl, 100 * pnl / p["size"], p["id"]),
+    )
+    OPEN.pop(p["id"], None)
+    OPEN_COUNT[p["variant"]] -= 1
+    a = DB.execute("SELECT * FROM alerts WHERE mint=? AND variant=? AND status='accepted'", (p["mint"], p["variant"])).fetchone()
+    if a:
+        why = {"tp": "take-profit level reached", "sl": "stop level hit", "trail": "trailing stop hit",
+               "time": "time limit reached", "grad": "token graduated"}[reason]
+        asyncio.get_event_loop().create_task(
+            tg_send(f"<b>Exit signal</b> for {html.escape(s['name'])} (alert #{a['id']}): {why}. The rule says sell now "
+                    f"(paper result {100 * pnl / p['size']:+.0f}% after fees).\n<code>{p['mint']}</code>\n{links(p['mint'])}"))
+
+
+# ---------- Telegram ----------
+def tg_call(method, **params):
+    if not TOKEN:
+        return None
+    try:
+        req = urllib.request.Request(f"https://api.telegram.org/bot{TOKEN}/{method}", data=json.dumps(params).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return json.loads(r.read()).get("result")
+    except Exception as e:
+        log("telegram error", method, type(e).__name__)
+        return None
+
+
+async def tg_send(text, buttons=None):
+    # The Actions log of a public repo is public: log only the title line, never sizes or capital.
+    title = text.split("\n")[0]
+    log("TELEGRAM:", title[:80] if text.startswith("<b>") else "reply sent")
+    if not TOKEN or not CHAT:
+        return
+    params = dict(chat_id=CHAT, text=text, parse_mode="HTML", disable_web_page_preview=True)
+    if buttons:
+        params["reply_markup"] = {"inline_keyboard": buttons}
+    await asyncio.get_event_loop().run_in_executor(None, lambda: tg_call("sendMessage", **params))
+
+
+def links(mint):
+    return f'<a href="https://pump.fun/coin/{mint}">pump.fun</a> | <a href="https://dexscreener.com/solana/{mint}">Dexscreener</a> | <a href="https://rugcheck.xyz/tokens/{mint}">RugCheck</a>'
+
+
+def record(variant):
+    r = DB.execute("SELECT COUNT(*) n, AVG(pnl_pct) a FROM positions WHERE variant=? AND state='closed'", (variant,)).fetchone()
+    return r["n"], r["a"]
+
+
+async def send_alert(variant, s, age):
+    now = time.time()
+    ALERT_TIMES[:] = [t for t in ALERT_TIMES if now - t < 3600]
+    if PAUSED[0] or len(ALERT_TIMES) >= CFG["max_alerts_per_hour"]:
+        return
+    ALERT_TIMES.append(now)
+    f, e = VARIANTS[variant]
+    ex = EXITS[e]
+    n, avg = record(variant)
+    proven = n >= 50 and avg is not None and avg > 0
+    capital = float(setting("capital", 0) or 0)
+    size_usd = round(capital * CFG["max_pct_per_trade"] / 100 * (1.0 if proven else 0.5), 2) if capital else 0
+    DB.execute("INSERT INTO alerts(ts,mint,name,variant,size_usd,status) VALUES(?,?,?,?,?,'sent')", (now, s["mint"], s["name"], variant, size_usd))
+    aid = DB.execute("SELECT last_insert_rowid()").fetchone()[0]
+    mcap = s["price"] * 1e9 * SOL_USD[0]
+    size_line = (f"Size cap: ${size_usd:.2f} ({size_usd / SOL_USD[0]:.3f} SOL), {CFG['max_pct_per_trade'] * (1 if proven else 0.5):g}% of your capital. "
+                 "This is a risk limit from your settings, not a prediction." if size_usd else "Send /capital 500 (your number) to get a size cap.")
+    text = (f"<b>Signal #{aid}: {html.escape(s['name'])}</b> (${html.escape(s['sym'])})\n"
+            f"Rule: {f}. {age:.0f}s old, {len(s['buyers'])} buyers, curve {progress(s) * 100:.0f}% full, market cap about ${mcap:,.0f}\n"
+            f"Plan: sell at +{ex['tp'] or '(trail)'}%, stop at {ex['sl']}%, out within {ex['hold'] // 60} min\n"
+            f"Paper record of this rule: {n} closed trades, average {avg if avg is not None else 0:+.1f}% "
+            f"({'proven' if proven else 'unproven: most rules like this lose'})\n{size_line}\n"
+            f"<code>{s['mint']}</code>\n{links(s['mint'])}")
+    btn = [[{"text": "Accept 100%", "callback_data": f"a|{aid}|100"}, {"text": "Accept 50%", "callback_data": f"a|{aid}|50"},
+            {"text": "Skip", "callback_data": f"s|{aid}|0"}]]
+    await tg_send(text, btn)
+
+
+async def telegram_loop(stop):
+    if not TOKEN or not CHAT:
+        log("Telegram off (no TELEGRAM_TOKEN / TELEGRAM_CHAT_ID): alerts print to the log only")
+        return
+    offset = 0
+    loop = asyncio.get_event_loop()
+    while not stop.is_set():
+        ups = await loop.run_in_executor(None, lambda: tg_call("getUpdates", offset=offset, timeout=20, allowed_updates=["message", "callback_query"]))
+        for u in ups or []:
+            offset = u["update_id"] + 1
+            try:
+                await handle_update(u)
+            except Exception as e:
+                log("update error", repr(e))
+        if ups is None:
+            await asyncio.sleep(5)
+
+
+async def handle_update(u):
+    loop = asyncio.get_event_loop()
+    cq = u.get("callback_query")
+    if cq:
+        if str(cq["message"]["chat"]["id"]) != CHAT:
+            return
+        kind, aid, pct = cq["data"].split("|")
+        a = DB.execute("SELECT * FROM alerts WHERE id=?", (int(aid),)).fetchone()
+        if not a or a["status"] != "sent":
+            await loop.run_in_executor(None, lambda: tg_call("answerCallbackQuery", callback_query_id=cq["id"], text="Already answered"))
+            return
+        if kind == "s":
+            DB.execute("UPDATE alerts SET status='skipped' WHERE id=?", (a["id"],))
+            await loop.run_in_executor(None, lambda: tg_call("answerCallbackQuery", callback_query_id=cq["id"], text="Skipped"))
+            return
+        usd = round(a["size_usd"] * int(pct) / 100, 2)
+        DB.execute("UPDATE alerts SET status='accepted', accepted_usd=? WHERE id=?", (usd, a["id"]))
+        await loop.run_in_executor(None, lambda: tg_call("answerCallbackQuery", callback_query_id=cq["id"], text="Noted"))
+        amount = f"${usd:.2f} ({usd / SOL_USD[0]:.3f} SOL)" if usd else "the amount you choose"
+        await tg_send(f"Noted for #{a['id']} {html.escape(a['name'])}: you plan {amount}. "
+                      f"I do not place the trade. Buy it yourself in Axiom or pump.fun, or reply /took {a['id']} <usd> if you bought a different amount. "
+                      f"I will message you when the exit rule fires.\n<code>{a['mint']}</code>\n{links(a['mint'])}")
+        return
+    m = u.get("message")
+    if not m or str(m["chat"]["id"]) != CHAT:
+        return
+    parts = (m.get("text") or "").split()
+    if not parts:
+        return
+    cmd = parts[0].split("@")[0].lower()
+    if cmd == "/capital" and len(parts) > 1:
+        put("capital", float(parts[1]))
+        await tg_send(f"Capital set to ${float(parts[1]):,.2f}. Size caps are {CFG['max_pct_per_trade']:g}% of this (half while a rule is unproven).")
+    elif cmd == "/took" and len(parts) > 2:
+        DB.execute("UPDATE alerts SET status='accepted', accepted_usd=? WHERE id=?", (float(parts[2]), int(parts[1])))
+        await tg_send(f"Recorded #{parts[1]}: you bought ${float(parts[2]):.2f}.")
+    elif cmd == "/pause":
+        PAUSED[0] = True
+        await tg_send("Alerts paused. Paper trading continues.")
+    elif cmd == "/resume":
+        PAUSED[0] = False
+        await tg_send("Alerts on.")
+    elif cmd in ("/status", "/results"):
+        await tg_send(f"<pre>{html.escape(report_text(12))}</pre>")
+    else:
+        await tg_send("Commands: /capital 500, /took 12 20, /pause, /resume, /status")
+
+
+# ---------- stream ----------
+async def stream(stop):
+    sub = {"jsonrpc": "2.0", "id": 1, "method": "logsSubscribe", "params": [{"mentions": [PUMP]}, {"commitment": "confirmed"}]}
+    events = 0
+    while not stop.is_set():
+        try:
+            async with websockets.connect(CFG["ws_url"], open_timeout=20, max_size=None) as ws:
+                await ws.send(json.dumps(sub))
+                log("stream connected")
+                while not stop.is_set():
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), 30)
+                    except asyncio.TimeoutError:
+                        raise ConnectionError("no data for 30 s")
+                    v = (json.loads(raw).get("params") or {}).get("result", {}).get("value")
+                    if not v or v.get("err"):
+                        continue
+                    for line in v["logs"]:
+                        if not line.startswith("Program data: "):
+                            continue
+                        buf = base64.b64decode(line[14:])
+                        d8 = buf[:8]
+                        if d8 == TRADE and len(buf) >= 129:
+                            mint = b58(buf[8:40])
+                            if mint not in TS:
+                                continue
+                            sol, tok = struct.unpack_from("<QQ", buf, 40)
+                            vs, vt, rs, rt = struct.unpack_from("<QQQQ", buf, 97)
+                            events += 1
+                            on_trade(mint, sol / 1e9, tok / 1e6, buf[56], b58(buf[57:89]), vs / 1e9, vt / 1e6, rt / 1e6)
+                        elif d8 == CREATE:
+                            try:
+                                o = 8
+                                parts = []
+                                for _ in range(3):
+                                    ln = struct.unpack_from("<I", buf, o)[0]
+                                    parts.append(buf[o + 4:o + 4 + ln].decode(errors="replace"))
+                                    o += 4 + ln
+                                on_create(parts[0], parts[1], b58(buf[o:o + 32]), b58(buf[o + 64:o + 96]))
+                            except Exception:
+                                pass
+        except Exception as e:
+            log("stream error", type(e).__name__, str(e)[:80], "- reconnecting")
+            await asyncio.sleep(3)
+
+
+async def sweeper(stop):
+    loop = asyncio.get_event_loop()
+    last_stat, last_sol = time.time(), 0
+    while not stop.is_set():
+        await asyncio.sleep(1)
+        now = time.time()
+        for p in list(OPEN.values()):
+            s = TS.get(p["mint"])
+            if s is None:
+                continue
+            if p["state"] == "pending" and now - p["signal_ts"] >= CFG["latency_s"]:
+                fill(p, s)
+            elif p["state"] == "open":
+                check_exit(p, s, now)
+        for m in [m for m, s in TS.items() if now - s["last_ts"] > 1200 and not any(p["mint"] == m for p in OPEN.values())]:
+            del TS[m]
+        if now - last_sol > 600:
+            last_sol = now
+            try:
+                j = await loop.run_in_executor(None, lambda: json.loads(urllib.request.urlopen(urllib.request.Request(
+                    "https://api.geckoterminal.com/api/v2/simple/networks/solana/token_price/So11111111111111111111111111111111111111112",
+                    headers={"User-Agent": "paper-bot/0.1"}), timeout=15).read()))
+                SOL_USD[0] = float(list(j["data"]["attributes"]["token_prices"].values())[0])
+            except Exception:
+                pass
+        if now - last_stat > 60:
+            last_stat = now
+            log(f"tracking={len(TS)} open={sum(1 for p in OPEN.values() if p['state'] == 'open')} pending={sum(1 for p in OPEN.values() if p['state'] == 'pending')} SOL=${SOL_USD[0]:.0f}")
+
+
+def report_text(limit=40):
+    rows = DB.execute("SELECT variant, COUNT(*) n, AVG(pnl_pct) a, SUM(pnl_sol) t FROM positions WHERE state='closed' GROUP BY variant ORDER BY a DESC LIMIT ?", (limit,)).fetchall()
+    out = [f"{'variant':26} {'n':>5} {'avg%':>7} {'total SOL':>9}"]
+    out += [f"{r['variant']:26} {r['n']:5d} {r['a']:7.1f} {r['t']:9.2f}" for r in rows]
+    sent = DB.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
+    taken = DB.execute("SELECT COUNT(*) FROM alerts WHERE status='accepted'").fetchone()[0]
+    out.append(f"alerts sent: {sent}, accepted: {taken}")
+    return "\n".join(out)
+
+
+async def main():
+    stop = asyncio.Event()
+    DB.execute("UPDATE positions SET state='abandoned' WHERE state IN('pending','open')")  # left over from a stopped run
+    if os.environ.get("CAPITAL_USD") and setting("capital") is None:
+        put("capital", float(os.environ["CAPITAL_USD"]))  # from a repo secret, so it never lands in the public ledger
+    mins = float(sys.argv[sys.argv.index("--minutes") + 1]) if "--minutes" in sys.argv else None
+    if mins:
+        asyncio.get_event_loop().call_later(mins * 60, stop.set)
+    if (ROOT / "STOP").exists():
+        return
+    await asyncio.gather(stream(stop), sweeper(stop), telegram_loop(stop))
+
+
+if __name__ == "__main__":
+    if "--report" in sys.argv:
+        print(report_text())
+    else:
+        asyncio.run(main())

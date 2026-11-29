@@ -1,0 +1,12 @@
+{
+  "ws_url": "wss://api.mainnet-beta.solana.com",
+  "fee_pct": 1.0,
+  "tip_sol": 0.002,
+  "size_sol": 0.3,
+  "latency_s": 1.5,
+  "max_open_per_variant": 15,
+  "alert_filters": ["buyers", "dip"],
+  "alert_exit": "tp50_sl25_5m",
+  "max_alerts_per_hour": 6,
+  "max_pct_per_trade": 1.0
+}

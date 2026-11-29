@@ -3,3 +3,5 @@ ledger.db-*
 STOP
 __pycache__/
 dashboard.html
+stream.db
+stream.db-*

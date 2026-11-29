@@ -1,0 +1,58 @@
+# Live pump.fun curve paper bot with Telegram alerts. Paper only: it holds no keys and places no orders.
+# The public ledger (positions only) lives on the "data-stream" branch. Alerts and capital never leave the runner.
+# Secrets: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID (optional), CAPITAL_USD (optional). Pause: repo variable STREAM_ENABLED=false.
+
+name: Stream bot
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long to run this job
+        default: "345"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stream-bot
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  run:
+    if: vars.STREAM_ENABLED != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: data-stream
+          path: data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install websockets
+      - name: Run (saves the ledger every 5 minutes)
+        env:
+          STREAM_LEDGER: work/stream.db
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          CAPITAL_USD: ${{ secrets.CAPITAL_USD }}
+        run: |
+          mkdir -p work && [ -f data/stream.db ] && cp data/stream.db work/stream.db || true
+          python stream.py --minutes "${{ github.event.inputs.minutes || '345' }}" &
+          BOT=$!
+          while kill -0 $BOT 2>/dev/null; do
+            for i in $(seq 1 30); do kill -0 $BOT 2>/dev/null || break; sleep 10; done
+            [ -f work/stream.db ] && bash scripts/save_stream.sh || true
+          done
+          wait $BOT
+      - name: Save ledger
+        if: always()
+        run: '[ -f work/stream.db ] && bash scripts/save_stream.sh || true'
