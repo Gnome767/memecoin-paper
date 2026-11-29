@@ -109,6 +109,10 @@ EXITS = {
     "tp50_sl25_5m": dict(tp=50, sl=-25, trail=None, hold=300),
     "tp100_sl35_15m": dict(tp=100, sl=-35, trail=None, hold=900),
     "trail25_10m": dict(tp=None, sl=-25, trail=25, hold=600),
+    # Selling in pieces. steps = (gain % on the coin's price, share of the ORIGINAL position to sell).
+    # Every sale pays the 1% fee and the flat tip, so many small sales cost more than one big one.
+    "ladder10": dict(tp=None, sl=-25, trail=None, hold=900, steps=[(10 * i, 0.1) for i in range(1, 11)]),
+    "ladder3": dict(tp=None, sl=-25, trail=25, hold=900, steps=[(50, 0.34), (100, 0.33)]),
 }
 VARIANTS = {f"{f}|{e}": (f, e) for f in FILTERS for e in EXITS}
 
@@ -171,7 +175,8 @@ def signal(variant, s, age):
         (variant, s["mint"], s["name"], "pending", now, CFG["size_sol"], age, len(s["buyers"]), progress(s)),
     )
     pid = DB.execute("SELECT last_insert_rowid()").fetchone()[0]
-    OPEN[pid] = dict(id=pid, variant=variant, mint=s["mint"], state="pending", signal_ts=now, size=CFG["size_sol"], tokens=0.0, peak_val=0.0)
+    OPEN[pid] = dict(id=pid, variant=variant, mint=s["mint"], state="pending", signal_ts=now, size=CFG["size_sol"], tokens=0.0,
+                     peak_val=0.0, tokens0=0.0, realized=0.0, steps_done=0, entry_mark=0.0, peak_mark=0.0)
     OPEN_COUNT[variant] = OPEN_COUNT.get(variant, 0) + 1
     f, e = VARIANTS[variant]
     if f in CFG["alert_filters"] and e == CFG["alert_exit"]:
@@ -185,29 +190,53 @@ def fill(p, s):
         OPEN.pop(p["id"], None)
         OPEN_COUNT[p["variant"]] -= 1
         return
-    p.update(state="open", tokens=toks, entry_ts=time.time(), peak_val=p["size"])
+    p.update(state="open", tokens=toks, tokens0=toks, entry_ts=time.time(), peak_val=p["size"], entry_mark=s["price"], peak_mark=s["price"])
     DB.execute("UPDATE positions SET state='open', entry_ts=?, tokens=?, peak_val=? WHERE id=?", (p["entry_ts"], toks, p["size"], p["id"]))
 
 
 def check_exit(p, s, now):
     ex = EXITS[VARIANTS[p["variant"]][1]]
-    val = sell_value(p["tokens"], s["vs"], s["vt"])
+    steps = ex.get("steps")
+    if steps:
+        p["peak_mark"] = max(p["peak_mark"], s["price"])
+        gain = 100 * (s["price"] / p["entry_mark"] - 1)
+        while p["steps_done"] < len(steps) and p["tokens"] > 0 and gain >= steps[p["steps_done"]][0]:
+            at, frac = steps[p["steps_done"]]
+            sell = min(p["tokens"], p["tokens0"] * frac)
+            p["realized"] += sell_value(sell, s["vs"], s["vt"])
+            p["tokens"] -= sell
+            p["steps_done"] += 1
+            notify_partial(p, s, at, frac)
+        if p["tokens"] <= 1e-9:
+            close(p, s, "tp")
+            return
+    val = sell_value(p["tokens"], s["vs"], s["vt"]) + p["realized"]
     p["peak_val"] = max(p["peak_val"], val)
     pnl = 100 * (val / p["size"] - 1)
     if ex["tp"] is not None and pnl >= ex["tp"]:
         close(p, s, "tp")
     elif pnl <= ex["sl"]:
         close(p, s, "sl")
-    elif ex["trail"] and p["peak_val"] >= p["size"] * 1.2 and val <= p["peak_val"] * (1 - ex["trail"] / 100):
+    elif steps and ex["trail"] and p["steps_done"] > 0 and s["price"] <= p["peak_mark"] * (1 - ex["trail"] / 100):
+        close(p, s, "trail")
+    elif not steps and ex["trail"] and p["peak_val"] >= p["size"] * 1.2 and val <= p["peak_val"] * (1 - ex["trail"] / 100):
         close(p, s, "trail")
     elif now - p["entry_ts"] >= ex["hold"]:
         close(p, s, "time")
 
 
+def notify_partial(p, s, at, frac):
+    a = DB.execute("SELECT * FROM alerts WHERE mint=? AND variant=? AND status='accepted'", (p["mint"], p["variant"])).fetchone()
+    if a:
+        asyncio.get_event_loop().create_task(
+            tg_send(f"<b>Sell part</b> of {html.escape(s['name'])} (alert #{a['id']}): the price is {at:+.0f}% from the entry. "
+                    f"The rule sells {frac * 100:.0f}% of the amount you bought now.\n<code>{p['mint']}</code>\n{links(p['mint'])}"))
+
+
 def close(p, s, reason):
     if p["state"] != "open":
         return
-    val = sell_value(p["tokens"], s["vs"], s["vt"])
+    val = (sell_value(p["tokens"], s["vs"], s["vt"]) if p["tokens"] > 1e-9 else 0.0) + p["realized"]
     pnl = val - p["size"]
     p["state"] = "closed"
     DB.execute(
@@ -260,6 +289,16 @@ def record(variant):
     return r["n"], r["a"]
 
 
+def plan_text(ex):
+    if ex.get("steps"):
+        st = ex["steps"]
+        sells = f"sell {st[0][1] * 100:.0f}% of the position at +{st[0][0]}%" + (
+            f", again at each step up to +{st[-1][0]}%" if len(st) > 1 else "")
+        tail = f", the rest trails {ex['trail']}% below the peak" if ex["trail"] else ""
+        return f"{sells}{tail}; stop {ex['sl']}%; out within {ex['hold'] // 60} min"
+    return (f"sell at +{ex['tp']}%" if ex["tp"] else f"trail {ex['trail']}% below the peak") + f", stop {ex['sl']}%, out within {ex['hold'] // 60} min"
+
+
 async def send_alert(variant, s, age):
     now = time.time()
     ALERT_TIMES[:] = [t for t in ALERT_TIMES if now - t < 3600]
@@ -279,7 +318,7 @@ async def send_alert(variant, s, age):
                  "This is a risk limit from your settings, not a prediction." if size_usd else "Send /capital 500 (your number) to get a size cap.")
     text = (f"<b>Signal #{aid}: {html.escape(s['name'])}</b> (${html.escape(s['sym'])})\n"
             f"Rule: {f}. {age:.0f}s old, {len(s['buyers'])} buyers, curve {progress(s) * 100:.0f}% full, market cap about ${mcap:,.0f}\n"
-            f"Plan: sell at +{ex['tp'] or '(trail)'}%, stop at {ex['sl']}%, out within {ex['hold'] // 60} min\n"
+            f"Plan: {plan_text(ex)}\n"
             f"Paper record of this rule: {n} closed trades, average {avg if avg is not None else 0:+.1f}% "
             f"({'proven' if proven else 'unproven: most rules like this lose'})\n{size_line}\n"
             f"<code>{s['mint']}</code>\n{links(s['mint'])}")
