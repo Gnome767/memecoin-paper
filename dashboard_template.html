@@ -1,0 +1,176 @@
+<title>Memecoin Paper Bot</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one column. Summary strip first, then the pipeline diagram, then the leaderboard and recent trades. */
+:root {
+  --bg: #f3f5f4; --panel: #ffffff; --ink: #14201c; --muted: #5c6b65; --line: #d9e0dd;
+  --accent: #0f766e; --accent-soft: #d5ede9; --gain: #15803d; --loss: #b4231a; --warn: #a16207; --warn-soft: #f6ecd2;
+  --f-display: "Space Grotesk", system-ui, sans-serif; --f-body: "Inter", system-ui, sans-serif; --f-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0e1513; --panel: #16201d; --ink: #e5eeea; --muted: #8fa39b; --line: #26332f;
+  --accent: #3dc7b6; --accent-soft: #15332f; --gain: #4ade80; --loss: #f87171; --warn: #e5b94a; --warn-soft: #2f2a15; color-scheme: dark; } }
+:root[data-theme="dark"] {
+  --bg: #0e1513; --panel: #16201d; --ink: #e5eeea; --muted: #8fa39b; --line: #26332f;
+  --accent: #3dc7b6; --accent-soft: #15332f; --gain: #4ade80; --loss: #f87171; --warn: #e5b94a; --warn-soft: #2f2a15; color-scheme: dark; }
+body { background: var(--bg); color: var(--ink); font-family: var(--f-body); font-size: 15px; line-height: 1.55;
+  padding-block: 28px 64px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+main { max-width: 980px; margin: 0 auto; display: grid; gap: 28px; }
+h1, h2, h3 { font-family: var(--f-display); margin: 0; text-wrap: balance; letter-spacing: -0.01em; }
+h1 { font-size: 30px; } h2 { font-size: 20px; } h3 { font-size: 15px; }
+p { margin: 0; max-width: 68ch; }
+.muted { color: var(--muted); }
+.mono { font-family: var(--f-mono); font-variant-numeric: tabular-nums; }
+header { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; justify-content: space-between; }
+.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+.stat .k { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+.stat .v { font-family: var(--f-mono); font-size: 24px; font-weight: 500; margin-top: 4px; }
+section { display: grid; gap: 14px; }
+.flow { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; counter-reset: s; }
+.step { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; position: relative; min-width: 0; display: grid; gap: 6px; align-content: start; }
+.step .tag { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); font-weight: 600; }
+.step p { font-size: 13.5px; color: var(--muted); }
+.step .arrow { position: absolute; right: -11px; top: 50%; transform: translateY(-50%); font-family: var(--f-mono); color: var(--accent); z-index: 1; background: var(--bg); line-height: 1; padding: 2px 0; }
+@media (max-width: 700px) { .step .arrow { display: none; } }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+.box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 8px; align-content: start; min-width: 0; }
+.box ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 14px; }
+.box.no { border-color: var(--warn); }
+.scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+table { border-collapse: collapse; width: 100%; min-width: 640px; font-size: 13.5px; }
+th, td { text-align: right; padding: 9px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }
+tr:last-child td { border-bottom: 0; }
+.bar { position: relative; height: 8px; width: 120px; background: var(--line); border-radius: 4px; display: inline-block; vertical-align: middle; }
+.bar i { position: absolute; top: 0; bottom: 0; border-radius: 4px; }
+.bar::after { content: ""; position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--muted); }
+.gain { color: var(--gain); } .loss { color: var(--loss); }
+.ctl { color: var(--muted); font-size: 11px; border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; margin-left: 6px; }
+.trades { display: grid; gap: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.trade { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1.6fr) auto auto; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); align-items: center; font-size: 13.5px; }
+.trade:last-child { border-bottom: 0; }
+.trade .n { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trade .vv { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 560px) { .trade { grid-template-columns: 1fr auto; } .trade .vv { grid-column: 1 / -1; order: 3; } .trade .r { display: none; } }
+.empty { padding: 22px; color: var(--muted); }
+footer { color: var(--muted); font-size: 12.5px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+
+<main>
+  <header>
+    <div style="display:grid;gap:6px">
+      <h1>Memecoin Paper Bot</h1>
+      <p class="muted">Watches Solana memecoins and pretends to trade them, so you can see what a rule would have made or lost.</p>
+    </div>
+    <div style="display:grid;gap:6px;justify-items:end">
+      <span class="pill">Paper only: no money, no keys</span>
+      <span class="muted mono" style="font-size:12px" id="built"></span>
+    </div>
+  </header>
+
+  <div class="strip" id="strip"></div>
+
+  <section>
+    <h2>How it works, step by step</h2>
+    <div class="flow">
+      <div class="step"><span class="tag">1 · Watch</span><h3>Public market feed</h3><p>Every 8 seconds it reads the newest and trending Solana pools from GeckoTerminal. No account or login is needed because this data is public.</p><span class="arrow">›</span></div>
+      <div class="step"><span class="tag">2 · Filter</span><h3>Does a coin match a rule?</h3><p>Liquidity, age, recent price move and buy/sell balance, plus safety checks from research (no mint or freeze authority, dev under 5%, top-10 holders under 30%, real buyers). Each safety rule runs next to a plain twin so you can see if it helps.</p><span class="arrow">›</span></div>
+      <div class="step"><span class="tag">3 · Pretend buy</span><h3>$25 paper position</h3><p>The entry waits 15 seconds, pays a 1% fee and a price impact based on how thin the pool is. This makes the paper result harsher and closer to reality.</p><span class="arrow">›</span></div>
+      <div class="step"><span class="tag">4 · Exit</span><h3>Four exit styles</h3><p>Take profit, stop loss, trailing stop or a time limit. A pool that vanishes or drains counts as a total loss.</p><span class="arrow">›</span></div>
+      <div class="step"><span class="tag">5 · Rank</span><h3>Ledger and leaderboard</h3><p>36 variants (9 filters × 4 exits) are compared on identical coins. This is the learning: keep what holds up over many trades.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>What is and is not connected</h2>
+    <div class="two">
+      <div class="box">
+        <h3>Connected</h3>
+        <ul>
+          <li>GeckoTerminal public pool data (free, no key)</li>
+          <li>Solana public RPC, used only to read wallet activity</li>
+          <li>GitHub Actions, which runs the bot while your laptop is off</li>
+        </ul>
+      </div>
+      <div class="box no">
+        <h3>Not connected, on purpose</h3>
+        <ul>
+          <li><b>Fomo, Axiom, J7Tracker.</b> They need an account and have no public access. The bot has none of them.</li>
+          <li>No wallet, no private key, no exchange login. It cannot spend anything.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Watching the big traders</h2>
+    <div class="two">
+      <div class="box">
+        <h3>How copying a trader works here</h3>
+        <p class="muted" style="font-size:14px">Trader wallets are public on the Solana blockchain. Paste a wallet address into <span class="mono">config.json</span> and the bot reads that wallet's buys directly from the chain, then pretend-buys the same coin and records the result.</p>
+      </div>
+      <div class="box">
+        <h3>What I still need from you</h3>
+        <p class="muted" style="font-size:14px">The wallet addresses of the traders you want to follow, copied from their Fomo or J7Tracker profile. Until some are added, the copy variants stay empty and every trade below comes from the market scan.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Rule leaderboard</h2>
+    <p class="muted" style="font-size:14px">Sorted by a conservative estimate of the average result (the last column). A rule only counts after about 50 closed trades with that number above zero, and it has to beat its control twin.</p>
+    <div class="scroll"><table id="tbl"></table></div>
+  </section>
+
+  <section>
+    <h2>Latest paper trades</h2>
+    <div class="trades" id="recent"></div>
+  </section>
+
+  <footer>Snapshot of the paper ledger. Prices are public market data and every income figure here is pretend. This is not financial advice.</footer>
+</main>
+
+<script>
+const D = __DATA__;
+const $ = (id) => document.getElementById(id);
+const pct = (x) => x == null ? "–" : (x > 0 ? "+" : "") + x.toFixed(1) + "%";
+const usd = (x) => (x > 0 ? "+$" : x < 0 ? "-$" : "$") + Math.abs(x).toFixed(2);
+const cls = (x) => x > 0 ? "gain" : x < 0 ? "loss" : "";
+$("built").textContent = "Snapshot " + D.built;
+
+const tiles = [
+  ["Paper P&L", usd(D.total_usd), cls(D.total_usd)],
+  ["Closed trades", D.closed, ""],
+  ["Open now", D.open + D.pending, ""],
+  ["Hours of data", D.hours.toFixed(1), ""],
+];
+$("strip").innerHTML = tiles.map(([k, v, c]) => `<div class="stat"><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join("");
+
+const span = Math.max(30, ...D.variants.map((v) => Math.abs(v.avg || 0)));
+const rows = D.variants.map((v) => {
+  const w = v.avg == null ? 0 : Math.min(50, Math.abs(v.avg) / span * 50);
+  const left = v.avg != null && v.avg < 0 ? 50 - w : 50;
+  const bar = `<span class="bar"><i style="left:${left}%;width:${w}%;background:var(${v.avg < 0 ? "--loss" : "--gain"})"></i></span>`;
+  const [f, e] = v.variant.split("|");
+  return `<tr><td>${f}<span class="ctl">${e}</span>${f === "control" ? '<span class="ctl">control</span>' : ""}</td>
+    <td class="mono">${v.closed}</td><td class="mono">${v.open + v.pending}</td>
+    <td class="mono">${v.win == null ? "–" : v.win.toFixed(0) + "%"}</td>
+    <td class="mono ${cls(v.avg)}">${pct(v.avg)} ${v.avg == null ? "" : bar}</td>
+    <td class="mono ${cls(v.total)}">${v.closed ? usd(v.total) : "–"}</td>
+    <td class="mono ${cls(v.low)}">${pct(v.low)}</td></tr>`;
+}).join("");
+$("tbl").innerHTML = `<thead><tr><th>Rule · exit</th><th>Closed</th><th>Open</th><th>Win</th><th>Avg result</th><th>Total</th><th>Safe estimate</th></tr></thead><tbody>${rows}</tbody>`;
+
+$("recent").innerHTML = D.recent.length ? D.recent.map((t) => {
+  const [f, e] = t.variant.split("|");
+  return `<div class="trade"><span class="n">${t.name}</span><span class="vv">${f} · ${e}</span>
+    <span class="r muted mono">${t.reason} · ${t.mins.toFixed(0)}m</span>
+    <span class="mono ${cls(t.pct)}">${pct(t.pct)} <span class="muted">${usd(t.usd)}</span></span></div>`;
+}).join("") : '<div class="empty">No trades have closed yet. Positions close when a take-profit, stop-loss, trailing stop or time limit is hit, so the first ones appear within about 30 minutes of the bot running.</div>';
+</script>

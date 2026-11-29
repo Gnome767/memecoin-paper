@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS positions(
   exit_ts REAL, exit_price REAL, exit_reason TEXT, pnl_usd REAL, pnl_pct REAL);
 CREATE TABLE IF NOT EXISTS wallet_state(wallet TEXT PRIMARY KEY, last_sig TEXT);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS watch(pool TEXT PRIMARY KEY, first_seen REAL, last_liq REAL);
 """
 )
 
@@ -106,6 +107,46 @@ def parse_pool(p, source):
     }
 
 
+# ---------- token safety data (Jupiter token API, free, no key) ----------
+JUP = {}
+
+
+def enrich(c):
+    """Attach Jupiter's audit and stats to a candidate. Returns True if it made a network call."""
+    hit = JUP.get(c["mint"])
+    if hit and time.time() - hit[0] < 600:
+        c["jup"] = hit[1]
+        return False
+    d = http("https://lite-api.jup.ag/tokens/v2/search?query=" + c["mint"])
+    j = next((t for t in (d or []) if t.get("id") == c["mint"]), None)
+    JUP[c["mint"]] = (time.time(), j)
+    c["jup"] = j
+    time.sleep(0.4)
+    return True
+
+
+def safe(c):
+    """No mint/freeze authority, dev holds <=5%, top-10 holders <=30%, at least 300 holders."""
+    j = c.get("jup")
+    if not j:
+        return False
+    a = j.get("audit") or {}
+    return (
+        a.get("mintAuthorityDisabled") is True
+        and a.get("freezeAuthorityDisabled") is True
+        and f(a.get("devBalancePercentage"), 0) <= 5  # field is absent when the dev holds nothing
+        and f(a.get("topHoldersPercentage"), 100) <= 30
+        and (j.get("holderCount") or 0) >= 300
+    )
+
+
+def organic(c):
+    """Safe, Jupiter organic score >=60, net buyers positive, at least 10 organic buyers in the last hour."""
+    j = c.get("jup") or {}
+    s = j.get("stats1h") or {}
+    return safe(c) and f(j.get("organicScore")) >= 60 and (s.get("numNetBuyers") or 0) > 0 and (s.get("numOrganicBuyers") or 0) >= 10
+
+
 # ---------- rule variants ----------
 FILTERS = {
     # control: only a liquidity/age floor, to show whether the momentum filters add anything
@@ -117,6 +158,12 @@ FILTERS = {
     "trend": lambda c: c["source"] == "trending" and c["liq"] >= 30000 and c["age"] >= 60
     and 10 <= c["h1"] <= 200,
     "copy": lambda c: c["source"] == "copy" and c["liq"] >= 5000,
+    # Safety layers from the Nov 2026 research (Jupiter audit fields). Each has a plain twin above, so the
+    # ledger shows whether the safety check helps, instead of assuming it does.
+    "safe_control": lambda c: FILTERS["control"](c) and safe(c),
+    "safe_momentum": lambda c: FILTERS["momentum"](c) and safe(c),
+    "safe_trend": lambda c: FILTERS["trend"](c) and safe(c),
+    "organic_trend": lambda c: FILTERS["trend"](c) and organic(c) and c["m5"] >= 0,
 }
 EXITS = {  # take profit %, stop loss %, trail (pct off peak once +20% up), max hold minutes
     "tp50_sl20_1h": dict(tp=50, sl=-20, trail=None, hold=60),
@@ -150,6 +197,21 @@ def fetch_candidates():
             except Exception:
                 pass
         time.sleep(1.2)
+    # The new-pools list only shows the last few minutes, so brand-new pools would never reach the 10+ minute
+    # age the filters need. Remember them and re-read them for up to 3 hours.
+    now = time.time()
+    for c in list(out.values()):
+        if c["source"] == "new":
+            DB.execute("INSERT OR IGNORE INTO watch VALUES(?,?,?)", (c["pool"], now, c["liq"]))
+    DB.execute("DELETE FROM watch WHERE first_seen < ? OR (first_seen < ? AND last_liq < 3000)", (now - 3 * 3600, now - 900))
+    rows = DB.execute("SELECT pool FROM watch WHERE first_seen < ? ORDER BY last_liq DESC LIMIT 60", (now - 300,)).fetchall()
+    live = fetch_pools([r["pool"] for r in rows])
+    for pool, c in live.items():
+        DB.execute("UPDATE watch SET last_liq=? WHERE pool=?", (c["liq"], pool))
+        if pool not in out:
+            c["source"] = "new"
+            out[pool] = c
+    DB.commit()
     return out
 
 
@@ -242,9 +304,13 @@ def make_signals(cands, copy_signals):
             c["source"] = "copy"
             c["label"] = label
             pool_list.append(c)
+    budget = 10  # Jupiter lookups per cycle
     for c in pool_list:
         if c["price"] <= 0:
             continue
+        if c["source"] != "copy" and c["liq"] >= 10000 and (c["age"] <= 180 or c["source"] == "trending") and budget > 0:
+            if enrich(c):
+                budget -= 1
         for v, (fl, ex) in VARIANTS.items():
             if already_traded(v, c["mint"]) or n_open(v) >= CFG["max_open_per_variant"]:
                 continue
