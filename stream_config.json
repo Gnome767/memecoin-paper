@@ -11,5 +11,6 @@
   "alert_exit": "ladder10",
   "max_alerts_per_hour": 6,
   "max_pct_per_trade": 1.0,
-  "story_min_coins": 6
+  "story_min_coins": 6,
+  "news_refresh_s": 180
 }

@@ -47,6 +47,12 @@ CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
 """
 )
 
+for _col in ("news INTEGER", "news_kw TEXT"):
+    try:
+        DB.execute(f"ALTER TABLE positions ADD COLUMN {_col}")
+    except sqlite3.OperationalError:
+        pass
+
 A58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 
@@ -109,6 +115,9 @@ FILTERS = {
     and not s["creator_sold"] and s["last_buy"] and story_top(s),
     "newsrunner": lambda s, age: age <= 1800 and len(s["buyers"]) >= 15 and 0.55 <= s["price"] / s["peak_price"] <= 0.85
     and not s["creator_sold"] and s["last_buy"] and news_linked(s),
+    "newsfresh": lambda s, age: age <= 600 and len(s["buyers"]) >= 10 and not s["creator_sold"] and news_linked(s),
+    "pullback": lambda s, age: age <= 1800 and len(s["buyers"]) >= 15 and 0.55 <= s["price"] / s["peak_price"] <= 0.85
+    and not s["creator_sold"] and s["last_buy"] and not news_linked(s),  # control for newsrunner: same shape, no news link
     # Round-two research (Nov 2026): demand at 5 min (survival study), deeper dips from a real run peak, organic volume
     "demand5": lambda s, age: 300 <= age <= 360 and len(s["buyers"]) >= 21 and not s["creator_sold"],
     "dipdeep": lambda s, age: s["peak_price"] * 1e9 * SOL_USD[0] >= 10000 and 0.50 <= s["price"] / s["peak_price"] <= 0.60
@@ -150,17 +159,57 @@ def keywords(name, sym):
     return sorted({k for k in toks if len(k) >= 3 and k not in STOP and not k.isdigit()})
 
 
-def fetch_trends():
+FEEDS = {
+    "googlenews": "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en",
+    "bbc": "https://feeds.bbci.co.uk/news/rss.xml",
+    "guardian": "https://www.theguardian.com/world/rss",
+    "nyt": "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml",
+    "aljazeera": "https://www.aljazeera.com/xml/rss/all.xml",
+    "cnn": "http://rss.cnn.com/rss/edition.rss",
+    "sky": "https://feeds.skynews.com/feeds/rss/home.xml",
+    "tmz": "https://www.tmz.com/rss.xml",
+    "verge": "https://www.theverge.com/rss/index.xml",
+}
+TREND_GEOS = ("US", "GB", "DE", "FR", "ES", "BR", "IN", "CA", "AU", "JP")
+NEWS_STOP = set("says said after over with about from into will could would amid than this that what when where have been their "
+                "more most year years news live watch video photos update report reports first last people man woman world".split())
+HOT = set()  # words that appear in 2+ different headlines across the feeds (proper nouns and acronyms)
+
+
+def _titles(url):
     import xml.etree.ElementTree as ET
-    words = set()
-    for g in ("US", "GB", "DE"):
-        try:
-            req = urllib.request.Request(f"https://trends.google.com/trending/rss?geo={g}", headers={"User-Agent": "Mozilla/5.0"})
-            for it in ET.fromstring(urllib.request.urlopen(req, timeout=20).read()).iter("item"):
-                words |= set(keywords(it.findtext("title") or "", ""))  # only the trending search term itself
-        except Exception:
-            pass
-    return words
+    try:
+        root = ET.fromstring(urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=15).read())
+        atom = "{http://www.w3.org/2005/Atom}"
+        return [(e.findtext("title") or e.findtext(atom + "title") or "") for e in list(root.iter("item")) + list(root.iter(atom + "entry"))]
+    except Exception:
+        return []
+
+
+def fetch_news():
+    """Returns (trend words, hot headline words). Trend words come from Google's trending searches in 10 countries; hot
+    words are capitalised names and acronyms that show up in two or more different headlines."""
+    import concurrent.futures as cf
+    urls = [f"https://trends.google.com/trending/rss?geo={g}" for g in TREND_GEOS] + list(FEEDS.values())
+    with cf.ThreadPoolExecutor(8) as ex:
+        got = list(ex.map(_titles, urls))
+    trends = set()
+    for titles in got[: len(TREND_GEOS)]:
+        for ti in titles:
+            trends |= set(keywords(ti, ""))
+    count, common = {}, set()
+    for titles in got[len(TREND_GEOS):]:
+        for ti in titles:
+            words = set()
+            for k, w in enumerate(re.findall(r"[A-Za-z][A-Za-z0-9']+", ti)):
+                lw = w.lower().replace("'s", "").strip("'")
+                if w[0].islower():
+                    common.add(lw)  # also seen in lower case somewhere, so it is an ordinary word, not a name
+                elif len(lw) >= 4 and lw not in STOP and lw not in NEWS_STOP and (k > 0 or w.isupper()):
+                    words.add(lw)
+            for lw in words:
+                count[lw] = count.get(lw, 0) + 1
+    return trends, {w for w, c in count.items() if c >= 2 and w not in common}
 
 
 def story_top(s):
@@ -172,8 +221,12 @@ def story_top(s):
     return False
 
 
+def news_words(s):
+    return [k for k in s["kw"] if k in TRENDS or k in HOT]
+
+
 def news_linked(s):
-    return any(k in TRENDS for k in s["kw"])
+    return bool(news_words(s))
 
 
 def on_create(name, sym, mint, creator):
@@ -244,6 +297,8 @@ def signal(variant, s, age):
         (variant, s["mint"], s["name"], "pending", now, CFG["size_sol"], age, len(s["buyers"]), progress(s)),
     )
     pid = DB.execute("SELECT last_insert_rowid()").fetchone()[0]
+    nw = news_words(s)
+    DB.execute("UPDATE positions SET news=?, news_kw=? WHERE id=?", (1 if nw else 0, ",".join(nw[:4]), pid))
     OPEN[pid] = dict(id=pid, variant=variant, mint=s["mint"], state="pending", signal_ts=now, chain_ts=s["chain_ts"], size=CFG["size_sol"], tokens=0.0,
                      peak_val=0.0, tokens0=0.0, realized=0.0, steps_done=0, entry_mark=0.0, peak_mark=0.0)
     OPEN_COUNT[variant] = OPEN_COUNT.get(variant, 0) + 1
@@ -632,13 +687,15 @@ async def sweeper(stop):
                 SOL_USD[0] = float(list(j["data"]["attributes"]["token_prices"].values())[0])
             except Exception:
                 pass
-        if now - last_tr > 900:
+        if now - last_tr > CFG.get("news_refresh_s", 180):
             last_tr = now
             try:
-                got = await loop.run_in_executor(None, fetch_trends)
-                if got:
+                tr, hot = await loop.run_in_executor(None, fetch_news)
+                if tr or hot:
                     TRENDS.clear()
-                    TRENDS.update(got)
+                    TRENDS.update(tr)
+                    HOT.clear()
+                    HOT.update(hot)
             except Exception:
                 pass
         if now - last_prune > 60:
@@ -649,13 +706,20 @@ async def sweeper(stop):
                     del CLUSTERS[kw]
         if now - last_stat > 60:
             last_stat = now
-            log(f"stories={sum(1 for v in CLUSTERS.values() if len(v) >= CFG['story_min_coins'])} trend_words={len(TRENDS)} tracking={len(TS)} open={sum(1 for p in OPEN.values() if p['state'] == 'open')} pending={sum(1 for p in OPEN.values() if p['state'] == 'pending')} SOL=${SOL_USD[0]:.0f}")
+            log(f"stories={sum(1 for v in CLUSTERS.values() if len(v) >= CFG['story_min_coins'])} trend_words={len(TRENDS)} hot_words={len(HOT)} tracking={len(TS)} open={sum(1 for p in OPEN.values() if p['state'] == 'open')} pending={sum(1 for p in OPEN.values() if p['state'] == 'pending')} SOL=${SOL_USD[0]:.0f}")
 
 
 def report_text(limit=40):
     rows = DB.execute("SELECT variant, COUNT(*) n, AVG(pnl_pct) a, SUM(pnl_sol) t FROM positions WHERE state='closed' GROUP BY variant ORDER BY a DESC LIMIT ?", (limit,)).fetchall()
     out = [f"{'variant':26} {'n':>5} {'avg%':>7} {'total SOL':>9}"]
     out += [f"{r['variant']:26} {r['n']:5d} {r['a']:7.1f} {r['t']:9.2f}" for r in rows]
+    try:
+        for flag, label in ((1, "news-linked coins"), (0, "other coins")):
+            r = DB.execute("SELECT COUNT(*) n, COUNT(DISTINCT mint) m, AVG(pnl_pct) a FROM positions WHERE state='closed' AND news=?", (flag,)).fetchone()
+            if r["n"]:
+                out.append(f"{label}: {r['n']} trades, {r['m']} coins, average {r['a']:+.1f}%")
+    except sqlite3.OperationalError:
+        pass
     sent = DB.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
     taken = DB.execute("SELECT COUNT(*) FROM alerts WHERE status='accepted'").fetchone()[0]
     out.append(f"alerts sent: {sent}, accepted: {taken}")
