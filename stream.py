@@ -17,6 +17,7 @@ import html
 import json
 import os
 import pathlib
+import re
 import sqlite3
 import struct
 import sys
@@ -102,6 +103,12 @@ FILTERS = {
     and not s["creator_sold"] and 0.05 <= progress(s) <= 0.45,
     "early": lambda s, age: age <= 90 and len(s["buyers"]) >= 12 and s["buys"] >= 2 * s["sells"]
     and not s["creator_sold"] and progress(s) >= 0.03,
+    # Stories: the coin leading a group of look-alike launches, bought after a pullback (the 'runner' idea),
+    # and any coin whose name matches something trending in the news.
+    "runner": lambda s, age: age <= 1800 and len(s["buyers"]) >= 20 and 0.55 <= s["price"] / s["peak_price"] <= 0.80
+    and not s["creator_sold"] and s["last_buy"] and story_top(s),
+    "newsrunner": lambda s, age: age <= 1800 and len(s["buyers"]) >= 15 and 0.55 <= s["price"] / s["peak_price"] <= 0.85
+    and not s["creator_sold"] and s["last_buy"] and news_linked(s),
     # Round-two research (Nov 2026): demand at 5 min (survival study), deeper dips from a real run peak, organic volume
     "demand5": lambda s, age: 300 <= age <= 360 and len(s["buyers"]) >= 21 and not s["creator_sold"],
     "dipdeep": lambda s, age: s["peak_price"] * 1e9 * SOL_USD[0] >= 10000 and 0.50 <= s["price"] / s["peak_price"] <= 0.60
@@ -131,8 +138,49 @@ ALERT_TIMES = []
 PAUSED = [False]
 
 
+# ---------- stories: coins that share a theme, and themes that are in the news ----------
+STOP = set("the and for you not are was with from this that your coin coins token tokens meme memes sol solana pump fun new "
+           "official inu finance protocol dao project launch live".split())
+CLUSTERS = {}   # keyword -> mints launched with that keyword (pruned to coins still tracked)
+TRENDS = set()  # keywords from Google Trends daily trending searches (US, UK, DE)
+
+
+def keywords(name, sym):
+    toks = re.findall(r"[a-z0-9]+", f"{name} {sym}".lower())
+    return sorted({k for k in toks if len(k) >= 3 and k not in STOP and not k.isdigit()})
+
+
+def fetch_trends():
+    import xml.etree.ElementTree as ET
+    words = set()
+    for g in ("US", "GB", "DE"):
+        try:
+            req = urllib.request.Request(f"https://trends.google.com/trending/rss?geo={g}", headers={"User-Agent": "Mozilla/5.0"})
+            for it in ET.fromstring(urllib.request.urlopen(req, timeout=20).read()).iter("item"):
+                words |= set(keywords(it.findtext("title") or "", ""))  # only the trending search term itself
+        except Exception:
+            pass
+    return words
+
+
+def story_top(s):
+    """True when this coin leads (most buyers) a group of at least story_min_coins live coins sharing a keyword."""
+    for kw in s["kw"]:
+        mem = [m for m in CLUSTERS.get(kw, []) if m in TS]
+        if len(mem) >= CFG["story_min_coins"] and max(mem, key=lambda m: len(TS[m]["buyers"])) == s["mint"]:
+            return True
+    return False
+
+
+def news_linked(s):
+    return any(k in TRENDS for k in s["kw"])
+
+
 def on_create(name, sym, mint, creator):
-    TS[mint] = dict(name=name, sym=sym, mint=mint, creator=creator, created=time.time(), buys=0, sells=0,
+    kws = keywords(name, sym)
+    for kw in kws:
+        CLUSTERS.setdefault(kw, []).append(mint)
+    TS[mint] = dict(kw=kws, name=name, sym=sym, mint=mint, creator=creator, created=time.time(), buys=0, sells=0,
                     buyers=set(), creator_sold=False, vs=30.0, vt=1_073_000_000.0, rt=INIT_REAL_TOKENS,
                     price=30.0 / 1_073_000_000.0, peak_price=30.0 / 1_073_000_000.0, peak_prog=0.0,
                     last_buy=False, last_ts=time.time(), fired=set(), hist=[], sol_in=0.0)
@@ -561,7 +609,7 @@ async def stream(stop):
 
 async def sweeper(stop):
     loop = asyncio.get_event_loop()
-    last_stat, last_sol = time.time(), 0
+    last_stat, last_sol, last_tr, last_prune = time.time(), 0, 0, 0
     while not stop.is_set():
         await asyncio.sleep(1)
         now = time.time()
@@ -584,9 +632,24 @@ async def sweeper(stop):
                 SOL_USD[0] = float(list(j["data"]["attributes"]["token_prices"].values())[0])
             except Exception:
                 pass
+        if now - last_tr > 900:
+            last_tr = now
+            try:
+                got = await loop.run_in_executor(None, fetch_trends)
+                if got:
+                    TRENDS.clear()
+                    TRENDS.update(got)
+            except Exception:
+                pass
+        if now - last_prune > 60:
+            last_prune = now
+            for kw in list(CLUSTERS):
+                CLUSTERS[kw] = [m for m in CLUSTERS[kw] if m in TS]
+                if not CLUSTERS[kw]:
+                    del CLUSTERS[kw]
         if now - last_stat > 60:
             last_stat = now
-            log(f"tracking={len(TS)} open={sum(1 for p in OPEN.values() if p['state'] == 'open')} pending={sum(1 for p in OPEN.values() if p['state'] == 'pending')} SOL=${SOL_USD[0]:.0f}")
+            log(f"stories={sum(1 for v in CLUSTERS.values() if len(v) >= CFG['story_min_coins'])} trend_words={len(TRENDS)} tracking={len(TS)} open={sum(1 for p in OPEN.values() if p['state'] == 'open')} pending={sum(1 for p in OPEN.values() if p['state'] == 'pending')} SOL=${SOL_USD[0]:.0f}")
 
 
 def report_text(limit=40):

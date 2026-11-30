@@ -5,8 +5,11 @@
   "size_sol": 0.3,
   "latency_s": 20,
   "max_open_per_variant": 15,
-  "alert_filters": ["dip"],
+  "alert_filters": [
+    "dip"
+  ],
   "alert_exit": "ladder10",
   "max_alerts_per_hour": 6,
-  "max_pct_per_trade": 1.0
+  "max_pct_per_trade": 1.0,
+  "story_min_coins": 6
 }
