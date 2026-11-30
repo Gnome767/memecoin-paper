@@ -6,7 +6,7 @@ name: Stream bot
 
 on:
   schedule:
-    - cron: "17 */6 * * *"
+    - cron: "17 * * * *"   # hourly: one job runs ~5h45m, the next one waits in the queue and starts as it ends
   workflow_dispatch:
     inputs:
       minutes:

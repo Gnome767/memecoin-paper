@@ -8,7 +8,7 @@ name: Paper bot
 
 on:
   schedule:
-    - cron: "3 */6 * * *"   # each job runs ~5h45m, so the next one starts as it ends
+    - cron: "3 * * * *"   # hourly: one job runs ~5h45m, the next one waits in the queue and starts as it ends
   workflow_dispatch:
     inputs:
       minutes:
